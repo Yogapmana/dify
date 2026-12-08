@@ -1,0 +1,559 @@
+# ==============================================================================
+# Dify v1.20.0 Docker Compose configuration tailored for Dokploy (Traefik proxy)
+#
+# Usage in Dokploy (https://dokploy.stis.ac.id/):
+#   1. Create Service -> Compose -> Provider: Git
+#   2. Compose Path: ./docker-compose.dokploy.yaml
+#   3. Environment tab: paste variables from .env.dokploy.example with real secrets
+#   4. Domains tab -> Add Domain:
+#        Service Name: nginx
+#        Host: dify-ai-dev.student.stis.ac.id
+#        Path: /
+#        Container Port: 80
+#        HTTPS: enabled
+#
+# Key differences from upstream docker/docker-compose.yaml (kept untouched):
+#   - Lives at repo root so Dokploy's generated .env is picked up automatically
+#   - No host port bindings (avoids port 80/443 conflict with Traefik and 5003 clashes)
+#   - Project-scoped upstream aliases for Nginx (prevents DNS collisions on shared dokploy-network)
+#   - Uses Docker named volumes for persistent data (safe across Git re-clones)
+#   - Preserves HTTPS X-Forwarded-Proto behind Traefik via ./docker/nginx/dokploy/
+#   - Default core stack (PostgreSQL, Weaviate, Collaboration WebSocket) always enabled
+# ==============================================================================
+
+x-shared-api-config: &shared-api-config
+  env_file:
+    - path: ./docker/envs/core-services/api-worker.env
+      required: false
+    - path: ./docker/envs/security.env
+      required: false
+    - path: ./docker/envs/databases/db-postgres.env
+      required: false
+    - path: ./docker/envs/databases/redis.env
+      required: false
+    - path: ./docker/envs/vectorstores/weaviate.env
+      required: false
+    - path: ./docker/envs/infrastructure/nginx.env
+      required: false
+    - path: ./docker/envs/infrastructure/ssrf-proxy.env
+      required: false
+    - path: ./docker/envs/core-services/api.env
+      required: false
+    - path: ./docker/envs/core-services/urls.env
+      required: false
+    - path: ../.env
+      required: false
+    - path: ./.env
+      required: false
+    - path: ./docker/envs/vectorstores/${VECTOR_STORE:-weaviate}.defaults
+      required: false
+    - ./docker/envs/core-services/api-worker.defaults
+    - ./docker/envs/core-services/urls.defaults
+    - ./docker/envs/core-services/api.defaults
+  restart: always
+
+x-shared-worker-config: &shared-worker-config
+  env_file:
+    - path: ./docker/envs/core-services/api-worker.env
+      required: false
+    - path: ./docker/envs/security.env
+      required: false
+    - path: ./docker/envs/databases/db-postgres.env
+      required: false
+    - path: ./docker/envs/databases/redis.env
+      required: false
+    - path: ./docker/envs/vectorstores/weaviate.env
+      required: false
+    - path: ./docker/envs/infrastructure/nginx.env
+      required: false
+    - path: ./docker/envs/infrastructure/ssrf-proxy.env
+      required: false
+    - path: ./docker/envs/core-services/worker.env
+      required: false
+    - path: ./docker/envs/core-services/urls.env
+      required: false
+    - path: ../.env
+      required: false
+    - path: ./.env
+      required: false
+    - path: ./docker/envs/vectorstores/${VECTOR_STORE:-weaviate}.defaults
+      required: false
+    - ./docker/envs/core-services/api-worker.defaults
+    - ./docker/envs/core-services/urls.defaults
+    - ./docker/envs/core-services/worker.defaults
+  restart: always
+
+x-shared-worker-beat-config: &shared-worker-beat-config
+  env_file:
+    - path: ./docker/envs/core-services/api-worker.env
+      required: false
+    - path: ./docker/envs/security.env
+      required: false
+    - path: ./docker/envs/databases/db-postgres.env
+      required: false
+    - path: ./docker/envs/databases/redis.env
+      required: false
+    - path: ./docker/envs/vectorstores/weaviate.env
+      required: false
+    - path: ./docker/envs/infrastructure/nginx.env
+      required: false
+    - path: ./docker/envs/infrastructure/ssrf-proxy.env
+      required: false
+    - path: ./docker/envs/core-services/worker-beat.env
+      required: false
+    - path: ./docker/envs/core-services/urls.env
+      required: false
+    - path: ../.env
+      required: false
+    - path: ./.env
+      required: false
+    - path: ./docker/envs/vectorstores/${VECTOR_STORE:-weaviate}.defaults
+      required: false
+    - ./docker/envs/core-services/api-worker.defaults
+    - ./docker/envs/core-services/urls.defaults
+    - ./docker/envs/core-services/worker-beat.defaults
+  restart: always
+
+services:
+  # Init container to fix storage permissions on named volumes
+  init_permissions:
+    image: busybox:latest
+    command:
+      - sh
+      - -c
+      - |
+        for DIR in /app/api/storage /app/plugin_daemon/storage; do
+          FLAG_FILE="$${DIR}/.init_permissions"
+          if [ -f "$${FLAG_FILE}" ]; then
+            echo "Permissions already initialized for $${DIR}."
+            continue
+          fi
+          echo "Initializing permissions for $${DIR}"
+          chown -R 1001:1001 "$${DIR}" && touch "$${FLAG_FILE}" || exit 1
+        done
+        echo "Permissions initialized. Exiting."
+    volumes:
+      - dify_app_storage:/app/api/storage
+      - dify_plugin_daemon:/app/plugin_daemon/storage
+    networks:
+      - default
+    restart: "no"
+
+  # API service
+  api:
+    <<: *shared-api-config
+    image: langgenius/dify-api:1.20.0
+    environment:
+      MODE: api
+      SECRET_KEY: ${SECRET_KEY:-}
+    depends_on:
+      init_permissions:
+        condition: service_completed_successfully
+      db_postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      agent_backend:
+        condition: service_started
+    volumes:
+      - dify_app_storage:/app/api/storage
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      ssrf_proxy_network: {}
+      default:
+        aliases:
+          - ${COMPOSE_PROJECT_NAME:-dify}-dify-api
+
+  # WebSocket service for workflow collaboration
+  api_websocket:
+    <<: *shared-api-config
+    image: langgenius/dify-api:1.20.0
+    environment:
+      MODE: api
+      SECRET_KEY: ${SECRET_KEY:-}
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        export SERVER_WORKER_AMOUNT="$${API_WEBSOCKET_WORKER_AMOUNT:-1}"
+        export SERVER_WORKER_CLASS="$${API_WEBSOCKET_WORKER_CLASS:-geventwebsocket.gunicorn.workers.GeventWebSocketWorker}"
+        export SERVER_WORKER_CONNECTIONS="$${API_WEBSOCKET_WORKER_CONNECTIONS:-1000}"
+        export GUNICORN_TIMEOUT="$${API_WEBSOCKET_GUNICORN_TIMEOUT:-360}"
+        exec /bin/bash /entrypoint.sh
+    depends_on:
+      init_permissions:
+        condition: service_completed_successfully
+      db_postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    volumes:
+      - dify_app_storage:/app/api/storage
+    networks:
+      ssrf_proxy_network: {}
+      default:
+        aliases:
+          - ${COMPOSE_PROJECT_NAME:-dify}-dify-websocket
+
+  # Celery worker for dataset, workflow, mail, and other async queues
+  worker:
+    <<: *shared-worker-config
+    image: langgenius/dify-api:1.20.0
+    environment:
+      MODE: worker
+      SECRET_KEY: ${SECRET_KEY:-}
+    depends_on:
+      init_permissions:
+        condition: service_completed_successfully
+      db_postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      agent_backend:
+        condition: service_started
+    volumes:
+      - dify_app_storage:/app/api/storage
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A celery_healthcheck.celery inspect ping"]
+      interval: ${COMPOSE_WORKER_HEALTHCHECK_INTERVAL:-30s}
+      timeout: ${COMPOSE_WORKER_HEALTHCHECK_TIMEOUT:-30s}
+      retries: 3
+      start_period: 60s
+      disable: ${COMPOSE_WORKER_HEALTHCHECK_DISABLED:-true}
+    networks:
+      - ssrf_proxy_network
+      - default
+
+  # Celery beat for scheduling periodic tasks
+  worker_beat:
+    <<: *shared-worker-beat-config
+    image: langgenius/dify-api:1.20.0
+    environment:
+      MODE: beat
+      SECRET_KEY: ${SECRET_KEY:-}
+    depends_on:
+      init_permissions:
+        condition: service_completed_successfully
+      db_postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A celery_healthcheck.celery inspect ping"]
+      interval: ${COMPOSE_WORKER_HEALTHCHECK_INTERVAL:-30s}
+      timeout: ${COMPOSE_WORKER_HEALTHCHECK_TIMEOUT:-30s}
+      retries: 3
+      start_period: 60s
+      disable: ${COMPOSE_WORKER_HEALTHCHECK_DISABLED:-true}
+    networks:
+      - ssrf_proxy_network
+      - default
+
+  # Frontend web application
+  web:
+    image: langgenius/dify-web:1.20.0
+    restart: always
+    env_file:
+      - path: ./docker/envs/core-services/web.env
+        required: false
+      - path: ./docker/envs/security.env
+        required: false
+      - path: ./docker/envs/core-services/urls.env
+        required: false
+      - path: ../.env
+        required: false
+      - path: ./.env
+        required: false
+      - ./docker/envs/core-services/urls.defaults
+      - ./docker/envs/core-services/web.defaults
+    networks:
+      default:
+        aliases:
+          - ${COMPOSE_PROJECT_NAME:-dify}-dify-web
+
+  # PostgreSQL database
+  db_postgres:
+    env_file:
+      - path: ./docker/envs/databases/db-postgres.env
+        required: false
+      - ./docker/envs/databases/db-postgres.defaults
+    image: postgres:15-alpine
+    restart: always
+    command:
+      - sh
+      - -c
+      - >-
+        exec docker-entrypoint.sh postgres
+        -c "max_connections=$$POSTGRES_MAX_CONNECTIONS"
+        -c "shared_buffers=$$POSTGRES_SHARED_BUFFERS"
+        -c "work_mem=$$POSTGRES_WORK_MEM"
+        -c "maintenance_work_mem=$$POSTGRES_MAINTENANCE_WORK_MEM"
+        -c "effective_cache_size=$$POSTGRES_EFFECTIVE_CACHE_SIZE"
+        -c "statement_timeout=$$POSTGRES_STATEMENT_TIMEOUT"
+        -c "idle_in_transaction_session_timeout=$$POSTGRES_IDLE_IN_TRANSACTION_SESSION_TIMEOUT"
+    volumes:
+      - dify_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    networks:
+      - default
+
+  # Redis cache & broker
+  redis:
+    env_file:
+      - path: ./docker/envs/databases/redis.env
+        required: false
+      - ./docker/envs/databases/redis.defaults
+    image: redis:6-alpine
+    restart: always
+    volumes:
+      - dify_redis_data:/data
+    command: ["sh", "-c", 'exec docker-entrypoint.sh redis-server --requirepass "$$REDIS_PASSWORD"']
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "redis-cli ping | grep -q PONG",
+        ]
+    networks:
+      - default
+
+  # Weaviate vector store
+  weaviate:
+    env_file:
+      - path: ./docker/envs/vectorstores/weaviate.env
+        required: false
+      - ./docker/envs/vectorstores/weaviate.defaults
+    image: cr.weaviate.io/semitechnologies/weaviate:1.39.13
+    restart: always
+    volumes:
+      - dify_weaviate_data:/var/lib/weaviate
+    networks:
+      - default
+
+  # Code execution sandbox
+  sandbox:
+    image: langgenius/dify-sandbox:0.2.15
+    restart: always
+    env_file:
+      - path: ./docker/envs/core-services/sandbox.env
+        required: false
+      - path: ./docker/envs/security.env
+        required: false
+      - path: ../.env
+        required: false
+      - path: ./.env
+        required: false
+      - ./docker/envs/core-services/sandbox.defaults
+    volumes:
+      - dify_sandbox_dependencies:/dependencies
+      - ./docker/volumes/sandbox/conf:/conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'curl -f "http://localhost:$$SANDBOX_PORT/health"']
+    networks:
+      - ssrf_proxy_network
+
+  # Local sandbox for Dify Agent shell workspaces (isolated off `default`)
+  local_sandbox:
+    image: langgenius/dify-agent-local-sandbox:1.20.0
+    command: ["shellctl", "serve", "--listen", "0.0.0.0:5004", "--require-auth-token"]
+    restart: always
+    env_file:
+      - path: ./docker/envs/core-services/local-sandbox.env
+        required: false
+    environment:
+      - SHELLCTL_AUTH_TOKEN=${DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN:-${DIFY_AGENT_SHELLCTL_AUTH_TOKEN:-}}
+      - HTTP_PROXY=http://agent_ssrf_proxy:3128
+      - HTTPS_PROXY=http://agent_ssrf_proxy:3128
+      - NO_PROXY=localhost,127.0.0.1
+    volumes:
+      - dify_agent_local_sandbox_home:/home/dify
+      - dify_agent_local_sandbox_workspace:/workspace
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5004/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - agent_sandbox_network
+      - local_sandbox_proxy_network
+
+  # Plugin daemon (no host port published to prevent port 5003 conflicts)
+  plugin_daemon:
+    image: langgenius/dify-plugin-daemon:0.6.16-local
+    restart: always
+    env_file:
+      - path: ./docker/envs/core-services/api-worker.env
+        required: false
+      - path: ./docker/envs/core-services/plugin-daemon.env
+        required: false
+      - path: ./docker/envs/security.env
+        required: false
+      - path: ./docker/envs/databases/db-postgres.env
+        required: false
+      - path: ./docker/envs/databases/redis.env
+        required: false
+      - path: ../.env
+        required: false
+      - path: ./.env
+        required: false
+      - ./docker/envs/core-services/api-worker.defaults
+      - ./docker/envs/core-services/plugin-daemon.defaults
+    environment:
+      PLUGIN_REMOTE_INSTALLING_PORT: ${PLUGIN_DEBUGGING_PORT:-5003}
+    volumes:
+      - dify_plugin_daemon:/app/storage
+    depends_on:
+      init_permissions:
+        condition: service_completed_successfully
+      db_postgres:
+        condition: service_healthy
+    networks:
+      ssrf_proxy_network: {}
+      default:
+        aliases:
+          - ${COMPOSE_PROJECT_NAME:-dify}-dify-plugin-daemon
+
+  # Dify Agent backend service
+  agent_backend:
+    image: langgenius/dify-agent-backend:1.20.0
+    restart: always
+    env_file:
+      - path: ./docker/envs/security.env
+        required: false
+      - path: ./docker/envs/databases/redis.env
+        required: false
+      - path: ./docker/envs/core-services/dify-agent.env
+        required: false
+      - path: ../.env
+        required: false
+      - path: ./.env
+        required: false
+      - ./docker/envs/core-services/dify-agent.defaults
+    environment:
+      DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN: ${DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN:-${DIFY_AGENT_SHELLCTL_AUTH_TOKEN:-}}
+    depends_on:
+      redis:
+        condition: service_started
+      plugin_daemon:
+        condition: service_started
+    networks:
+      - default
+      - agent_sandbox_network
+
+  # Dedicated SSRF proxy for local_sandbox
+  agent_ssrf_proxy:
+    image: ubuntu/squid:latest
+    restart: always
+    volumes:
+      - ./docker/ssrf_proxy/squid-agent.conf.template:/etc/squid/squid.conf.template:ro
+      - ./docker/ssrf_proxy/squid-common.conf.template:/etc/squid/dify_common.conf.template:ro
+      - ./docker/ssrf_proxy/docker-agent-entrypoint.sh:/docker-entrypoint-mount.sh:ro
+    entrypoint:
+      [
+        "sh",
+        "-c",
+        "cp /docker-entrypoint-mount.sh /docker-entrypoint.sh && sed -i 's/\r$$//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh && /docker-entrypoint.sh",
+      ]
+    env_file:
+      - path: ./docker/envs/infrastructure/ssrf-proxy.env
+        required: false
+      - ./docker/envs/infrastructure/ssrf-proxy.defaults
+    networks:
+      - default
+      - local_sandbox_proxy_network
+
+  # SSRF proxy for API, workers, sandbox, and plugin_daemon
+  ssrf_proxy:
+    env_file:
+      - path: ./docker/envs/infrastructure/ssrf-proxy.env
+        required: false
+      - ./docker/envs/infrastructure/ssrf-proxy.defaults
+    image: ubuntu/squid:latest
+    restart: always
+    volumes:
+      - ./docker/ssrf_proxy/squid.conf.template:/etc/squid/squid.conf.template:ro
+      - ./docker/ssrf_proxy/squid-common.conf.template:/etc/squid/dify_common.conf.template:ro
+      - ./docker/ssrf_proxy/docker-entrypoint.sh:/docker-entrypoint-mount.sh:ro
+    entrypoint:
+      [
+        "sh",
+        "-c",
+        "cp /docker-entrypoint-mount.sh /docker-entrypoint.sh && sed -i 's/\r$$//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh && /docker-entrypoint.sh",
+      ]
+    networks:
+      - ssrf_proxy_network
+      - default
+
+  # Internal Nginx gateway behind Dokploy's Traefik (NO host port 80/443 published)
+  nginx:
+    env_file:
+      - path: ./docker/envs/infrastructure/nginx.env
+        required: false
+      - path: ../.env
+        required: false
+      - path: ./.env
+        required: false
+      - ./docker/envs/infrastructure/nginx.defaults
+    image: nginx:latest
+    restart: always
+    volumes:
+      - ./docker/nginx/dokploy/nginx.conf.template:/etc/nginx/nginx.conf.template:ro
+      - ./docker/nginx/dokploy/proxy.conf.template:/etc/nginx/proxy.conf.template:ro
+      - ./docker/nginx/dokploy/default.conf.template:/etc/nginx/conf.d/default.conf.template:ro
+      - ./docker/nginx/https.conf.template:/etc/nginx/https.conf.template:ro
+      - ./docker/nginx/docker-entrypoint.sh:/docker-entrypoint-mount.sh:ro
+    entrypoint:
+      [
+        "sh",
+        "-c",
+        "cp /docker-entrypoint-mount.sh /docker-entrypoint.sh && sed -i 's/\r$$//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh && /docker-entrypoint.sh",
+      ]
+    environment:
+      NGINX_SSL_PORT: ${NGINX_SSL_PORT:-443}
+      NGINX_PORT: ${NGINX_PORT:-80}
+      NGINX_HTTPS_ENABLED: ${NGINX_HTTPS_ENABLED:-false}
+      # Project-scoped aliases prevent DNS collisions when Traefik attaches nginx to dokploy-network.
+      NGINX_API_UPSTREAM: ${NGINX_API_UPSTREAM:-${COMPOSE_PROJECT_NAME:-dify}-dify-api:5001}
+      NGINX_WEB_UPSTREAM: ${NGINX_WEB_UPSTREAM:-${COMPOSE_PROJECT_NAME:-dify}-dify-web:3000}
+      NGINX_PLUGIN_DAEMON_UPSTREAM: ${NGINX_PLUGIN_DAEMON_UPSTREAM:-${COMPOSE_PROJECT_NAME:-dify}-dify-plugin-daemon:5002}
+      NGINX_SOCKET_IO_UPSTREAM: ${NGINX_SOCKET_IO_UPSTREAM:-${COMPOSE_PROJECT_NAME:-dify}-dify-websocket:5001}
+    expose:
+      - "80"
+    depends_on:
+      - api
+      - web
+    # Explicitly declare `default` so Dokploy's Domains tab appends `dokploy-network`
+    # without detaching nginx from Dify's internal services.
+    networks:
+      - default
+
+networks:
+  ssrf_proxy_network:
+    driver: bridge
+    internal: true
+  local_sandbox_proxy_network:
+    driver: bridge
+    internal: true
+  agent_sandbox_network:
+    driver: bridge
+    internal: true
+
+volumes:
+  dify_app_storage:
+  dify_plugin_daemon:
+  dify_db_data:
+  dify_redis_data:
+  dify_weaviate_data:
+  dify_sandbox_dependencies:
+  dify_agent_local_sandbox_home:
+  dify_agent_local_sandbox_workspace:
